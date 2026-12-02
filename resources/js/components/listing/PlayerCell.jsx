@@ -1,4 +1,6 @@
 export default function PlayerCell({ username, compact = false }) {
+  if (!username) return <span>未知玩家</span>;
+
   return (
     <div className="flex items-center gap-2">
       <img

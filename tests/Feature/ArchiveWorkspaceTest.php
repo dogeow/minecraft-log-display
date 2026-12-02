@@ -93,6 +93,24 @@ class ArchiveWorkspaceTest extends TestCase
         $this->getJson('/api/logins?sort=online_time')->assertUnprocessable();
     }
 
+    public function test_archive_search_accepts_zero_and_orphaned_rows_remain_readable(): void
+    {
+        $matching = $this->player('Player0');
+        $other = $this->player('Alex');
+        foreach ([$matching->id, $other->id, 999] as $id) {
+            Login::create(['user_id' => $id, 'login_at' => '2026-02-01 10:00:00']);
+        }
+
+        $this->getJson('/api/logins?search=0')
+            ->assertOk()
+            ->assertJsonPath('paginatedData.meta.total', 1)
+            ->assertJsonPath('paginatedData.data.0.user.username', 'Player0');
+        $this->getJson('/api/logins')
+            ->assertOk()
+            ->assertJsonPath('paginatedData.meta.total', 3)
+            ->assertJsonPath('paginatedData.data.0.user.username', null);
+    }
+
     public function test_public_chat_search_cannot_probe_hidden_message_content(): void
     {
         $user = $this->player('Alex');

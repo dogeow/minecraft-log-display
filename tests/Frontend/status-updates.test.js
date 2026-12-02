@@ -118,6 +118,23 @@ it("recovers from a transport initialization failure without leaking unhandled e
   expect(createTransport).toHaveBeenCalledTimes(2);
 });
 
+it("recreates the subscription when the socket is open but the channel rejected it", async () => {
+  const service = await setup();
+  const failedSubscription = service.callbacks;
+  failedSubscription.disconnected("subscription-error");
+
+  await vi.advanceTimersByTimeAsync(60250);
+
+  expect(service.refresh).toHaveBeenCalledTimes(1);
+  expect(service.client.disconnect).toHaveBeenCalledTimes(1);
+  expect(service.client.reconnect).not.toHaveBeenCalled();
+  expect(service.createTransport).toHaveBeenCalledTimes(2);
+  failedSubscription.ready();
+  expect(service.onState).toHaveBeenLastCalledWith("connecting");
+  service.callbacks.ready();
+  expect(service.onState).toHaveBeenLastCalledWith("live");
+});
+
 it("closes the socket and stops requests while hidden, then catches up on return", async () => {
   const service = await setup();
   service.callbacks.ready();

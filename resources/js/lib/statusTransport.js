@@ -23,7 +23,7 @@ export async function createStatusTransport(config, callbacks) {
   echo
     .channel("minecraft.status")
     .subscribed(callbacks.ready)
-    .error(() => callbacks.disconnected("failed"))
+    .error(() => callbacks.disconnected("subscription-error"))
     .listen(".status.changed", (payload) => {
       const revision = payload?.revision;
       if (

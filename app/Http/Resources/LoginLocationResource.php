@@ -21,7 +21,7 @@ class LoginLocationResource extends JsonResource
             'ip' => $isAdmin ? $this->ip : null,
             'login_at' => $this->login?->login_at?->format('Y-m-d H:i:s'),
             'user' => [
-                'username' => $this->user->username,
+                'username' => $this->user?->username,
             ],
         ];
     }

@@ -9,7 +9,7 @@ return [
     | 这里配置 Minecraft 服务器日志文件的存储路径
     |
     */
-    'log_path' => env('MINECRAFT_LOG_PATH', storage_path('logs/minecraft')),
+    'log_path' => env('MINECRAFT_LOG_PATH') ?: storage_path('logs/minecraft'),
     'server' => [
         'ip' => env('MINECRAFT_SERVER_IP', '127.0.0.1'),
         'port' => env('MINECRAFT_SERVER_PORT', 25565),

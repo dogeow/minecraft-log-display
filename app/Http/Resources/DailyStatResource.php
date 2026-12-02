@@ -15,7 +15,7 @@ class DailyStatResource extends JsonResource
             'date' => $this->date->format('Y-m-d'),
             'online_time' => $this->online_time,
             'user' => [
-                'username' => $this->user->username,
+                'username' => $this->user?->username,
             ],
         ];
     }

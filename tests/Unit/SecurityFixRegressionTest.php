@@ -35,7 +35,7 @@ class SecurityFixRegressionTest extends TestCase
             'minecraft.server.status_cache_ttl' => 60,
         ]);
 
-        $service = new CachedMinecraftServerStatusService();
+        $service = new CachedMinecraftServerStatusService;
         $first = $service->getServerStatus();
         $second = $service->getServerStatus();
 
@@ -46,48 +46,22 @@ class SecurityFixRegressionTest extends TestCase
         $this->assertNotNull(Cache::get($cacheKey));
     }
 
-    public function test_minecraft_log_service_uses_login_position_cache_for_login_location(): void
+    public function test_minecraft_log_service_stores_position_with_login(): void
     {
-        $service = new MinecraftLogService();
-        $service->cacheLoginPosition('player_one', [
-            'world' => 'world',
-            'x' => 10.5,
-            'y' => 64.0,
-            'z' => -20.5,
-            'entity_id' => 777,
-            'ip' => '10.0.0.1',
-        ]);
-
-        $this->assertSame(
-            [
-                'world' => 'world',
-                'x' => 10.5,
-                'y' => 64.0,
-                'z' => -20.5,
-                'entity_id' => 777,
-                'ip' => '10.0.0.1',
-            ],
-            $service->pullLoginPosition('player_one')
-        );
-        $this->assertNull($service->pullLoginPosition('player_one'));
-
-        $service->cacheLoginPosition('player_one', [
-            'world' => 'world',
-            'x' => 11.5,
-            'y' => 65.0,
-            'z' => -21.0,
-            'entity_id' => 778,
-            'ip' => '10.0.0.2',
-        ]);
-
+        $service = new MinecraftLogService;
         $timestamp = Carbon::parse('2026-07-09 12:00:00');
         $login = $service->handleLogin(
             'player_one',
             '11111111-1111-1111-1111-111111111111',
             $timestamp,
-            '/tmp/mc.log',
-            'latest.log',
-            null
+            [
+                'world' => 'world',
+                'x' => 11.5,
+                'y' => 65.0,
+                'z' => -21.0,
+                'entity_id' => 778,
+                'ip' => '10.0.0.2',
+            ],
         );
 
         $this->assertNotNull($login);

@@ -7,16 +7,75 @@ use App\Models\Login;
 use App\Models\LoginLocation;
 use App\Models\User;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
 
 class MinecraftLogService
 {
-    private array $uuidCache = [];
-
-    private array $cachedLoginPositions = [];
-
     private const MALICIOUS_USER_PATTERN = '/^Cornbread\d+$/';
+
     private const REGEX_DATE_FILE = '/^(\d{4}-\d{2}-\d{2})-\d+\.log$/';
+
     private const REGEX_LOG_TIME = '/(\d{2}:\d{2}:\d{2})/';
+
+    private const REGEX_LOGIN_POSITION = '/^\[(.*?)\] \[Server thread\/INFO\]: (.*?)\[(.*?)\] logged in with entity id (\d+) at \(\[(.*?)\](.*?), (.*?), (.*?)\)/';
+
+    private const REGEX_UUID = '/^\[(.*?)\] \[User Authenticator.*?\]: UUID of player (.*?) is ([0-9a-f-]+)/';
+
+    private const REGEX_LOGIN = '/^\[(.*?)\] \[Craft Scheduler Thread.*?AuthMe\/INFO\]: \[AuthMe\] (.*?) logged in/';
+
+    private const REGEX_LOGOUT = '/^\[(.*?)\] \[Server thread\/INFO\]: (.*?) left the game/';
+
+    private const REGEX_CHAT = '/^\[(.*?)\] \[Async Chat Thread.*?\/INFO\]: \[Not Secure\] <(.*?)> (.*)/';
+
+    private const REGEX_SCIENTIST = '/^\[(.*?)\] \[Server thread\/WARN\]: (.*?) moved wrongly!/';
+
+    public function ingestLine(string $line, string $file, array &$pending): void
+    {
+        $line = rtrim($line, "\r\n");
+        if (preg_match(self::REGEX_UUID, $line, $matches)) {
+            $username = $matches[2];
+            if (! $this->isMaliciousUser($username)) {
+                unset($pending[$username]['login_id']);
+                $pending[$username]['uuid'] = $matches[3];
+            }
+        } elseif ($position = $this->parseLoginPosition($line)) {
+            $username = $position['username'];
+            if ($this->isMaliciousUser($username)) {
+                return;
+            }
+
+            $login = isset($pending[$username]['login_id']) ? Login::find($pending[$username]['login_id']) : null;
+            if ($login) {
+                $this->createLoginLocation($login, $position);
+                unset($pending[$username]);
+            } else {
+                $pending[$username]['position'] = $position;
+            }
+        } elseif (preg_match(self::REGEX_LOGIN, $line, $matches)) {
+            $username = $matches[2];
+            $position = $pending[$username]['position'] ?? null;
+            $login = $this->handleLogin(
+                $username,
+                $pending[$username]['uuid'] ?? null,
+                $this->parseTimestamp($matches[1], $file),
+                $position,
+            );
+
+            if ($login) {
+                unset($pending[$username]);
+                if ($position === null) {
+                    $pending[$username] = ['login_id' => $login->id];
+                }
+            }
+        } elseif (preg_match(self::REGEX_LOGOUT, $line, $matches)) {
+            $this->handleLogout($matches[2], $this->parseTimestamp($matches[1], $file));
+            unset($pending[$matches[2]]);
+        } elseif (preg_match(self::REGEX_CHAT, $line, $matches)) {
+            $this->handleChatMessage($matches[2], $matches[3], $this->parseTimestamp($matches[1], $file));
+        } elseif (preg_match(self::REGEX_SCIENTIST, $line, $matches)) {
+            User::where('username', $matches[2])->where('is_scientist', false)->update(['is_scientist' => true]);
+        }
+    }
 
     /**
      * 检查用户名是否为恶意用户.
@@ -31,46 +90,41 @@ class MinecraftLogService
     /**
      * 处理用户登录事件.
      *
-     * 创建 Login 记录，若提供日志路径则尝试使用已缓存的登录位置信息。
+     * 创建 Login 记录并写入已有的登录位置信息。
      * 更新用户在线状态和最后登录时间。跳过恶意用户和 1 分钟内重复登录。
      */
-    public function handleLogin(string $username, ?string $uuid, Carbon $timestamp, ?string $logPath = null, ?string $currentFile = null, ?array $loginPosition = null): ?Login
+    public function handleLogin(string $username, ?string $uuid, Carbon $timestamp, ?array $position = null): ?Login
     {
         if ($this->isMaliciousUser($username)) {
             return null;
         }
 
-        $user = User::firstOrCreate(
-            ['username' => $username],
-            ['uuid' => $uuid],
-        );
+        return DB::transaction(function () use ($username, $uuid, $timestamp, $position) {
+            $user = User::firstOrCreate(['username' => $username]);
+            // A renamed player can share a UUID with a historical username.
+            if ($user->uuid === null && $uuid !== null && ! User::where('uuid', $uuid)->exists()) {
+                $user->update(['uuid' => $uuid]);
+            }
 
-        $lastLogin = $user->logins()->latest()->first();
-        if ($lastLogin && $lastLogin->created_at->diffInMinutes($timestamp) <= 1) {
-            return null;
-        }
+            $lastLogin = $user->logins()->latest('login_at')->orderByDesc('id')->first();
+            // AuthMe can log the same event twice. A completed short session can be followed by a real login.
+            if ($lastLogin?->login_at && (
+                $timestamp->lte($lastLogin->login_at)
+                || ($lastLogin->logout_at === null && $lastLogin->login_at->diffInSeconds($timestamp) <= 60)
+                || ($lastLogin->logout_at && $timestamp->lt($lastLogin->logout_at))
+            )) {
+                return null;
+            }
 
-        $login = Login::create([
-            'user_id' => $user->id,
-            'login_at' => $timestamp,
-            'created_at' => $timestamp,
-        ]);
+            $login = $user->logins()->create(['login_at' => $timestamp, 'created_at' => $timestamp]);
+            if ($position !== null) {
+                $this->createLoginLocation($login, $position);
+            }
 
-        $position = $loginPosition;
-        if ($position === null && $logPath !== null && $currentFile !== null) {
-            $position = $this->pullLoginPosition($username);
-        }
+            $user->update(['is_online' => true, 'last_login_at' => $timestamp]);
 
-        if ($position !== null) {
-            $this->createLoginLocation($login, $user, $position);
-        }
-
-        $user->update([
-            'is_online' => true,
-            'last_login_at' => $timestamp,
-        ]);
-
-        return $login;
+            return $login;
+        });
     }
 
     /**
@@ -85,37 +139,23 @@ class MinecraftLogService
             return;
         }
 
-        $user = User::where('username', $username)->first();
-        if (!$user) {
-            return;
-        }
+        DB::transaction(function () use ($username, $timestamp) {
+            $user = User::where('username', $username)->lockForUpdate()->first();
+            $login = $user?->logins()->whereNotNull('login_at')->latest('login_at')->orderByDesc('id')->first();
 
-        $login = $user->logins()->whereNull('logout_at')->latest()->first();
-        if (!$login) {
-            return;
-        }
+            if (! $login || $login->logout_at !== null || $timestamp->lt($login->login_at)) {
+                return;
+            }
 
-        if ($timestamp->lt($login->login_at)) {
-            return;
-        }
-
-        $duration = $login->login_at->diffInSeconds($timestamp);
-        if ($duration <= 0) {
-            return;
-        }
-
-        $login->update([
-            'logout_at' => $timestamp,
-            'duration' => $duration,
-        ]);
-
-        $user->update([
-            'is_online' => false,
-            'last_logout_at' => $timestamp,
-            'total_online_time' => max(0, $user->total_online_time + $duration),
-        ]);
-
-        $this->updateDailyStats($user, $login, $duration);
+            $duration = (int) $login->login_at->diffInSeconds($timestamp);
+            $login->update(['logout_at' => $timestamp, 'duration' => $duration]);
+            $user->update([
+                'is_online' => false,
+                'last_logout_at' => $timestamp,
+                'total_online_time' => max(0, $user->total_online_time + $duration),
+            ]);
+            $this->updateDailyStats($user, $login, $duration);
+        });
     }
 
     /**
@@ -133,24 +173,10 @@ class MinecraftLogService
         $dailyStat->increment('online_time', $duration);
     }
 
-    public function cacheLoginPosition(string $username, array $position): void
+    public function createLoginLocation(Login $login, array $position): void
     {
-        $this->cachedLoginPositions[$username] = $position;
-    }
-
-    public function pullLoginPosition(string $username): ?array
-    {
-        $position = $this->cachedLoginPositions[$username] ?? null;
-        unset($this->cachedLoginPositions[$username]);
-
-        return $position;
-    }
-
-    public function createLoginLocation(Login $login, User $user, array $position): void
-    {
-        LoginLocation::create([
-            'login_id' => $login->id,
-            'user_id' => $user->id,
+        LoginLocation::firstOrCreate(['login_id' => $login->id], [
+            'user_id' => $login->user_id,
             'world' => $position['world'],
             'x' => (float) $position['x'],
             'y' => (float) $position['y'],
@@ -171,39 +197,41 @@ class MinecraftLogService
             return null;
         }
 
-        $user = User::firstOrCreate(['username' => $username]);
+        return DB::transaction(function () use ($username, $content, $timestamp) {
+            $user = User::firstOrCreate(['username' => $username]);
 
-        return ChatMessage::create([
-            'user_id' => $user->id,
-            'username' => $username,
-            'content' => $content,
-            'sent_at' => $timestamp,
-            'created_at' => $timestamp,
-        ]);
+            return ChatMessage::create([
+                'user_id' => $user->id,
+                'username' => $username,
+                'content' => $content,
+                'sent_at' => $timestamp,
+                'created_at' => $timestamp,
+            ]);
+        });
     }
 
-    /**
-     * 将用户名与 UUID 的映射存入缓存.
-     *
-     * 在日志解析过程中，User Authenticator 行出现时调用，
-     * 后续登录行通过 findUuidFromCache 获取。
-     */
-    public function cacheUuid(string $username, string $uuid): void
+    public function parseLoginPosition(string $line): ?array
     {
-        $this->uuidCache[$username] = $uuid;
-    }
+        if (! preg_match(self::REGEX_LOGIN_POSITION, $line, $matches)) {
+            return null;
+        }
 
-    /**
-     * 从缓存中取出用户 UUID 并清除.
-     *
-     * 每个 UUID 仅可使用一次，取出后立即从缓存中删除。
-     */
-    public function findUuidFromCache(string $username): ?string
-    {
-        $uuid = $this->uuidCache[$username] ?? null;
-        unset($this->uuidCache[$username]);
+        $address = ltrim($matches[3], '/');
+        if (preg_match('/^\[([^\]]+)\]:\d+$/', $address, $ipv6)) {
+            $address = $ipv6[1];
+        } elseif (substr_count($address, ':') === 1) {
+            $address = explode(':', $address, 2)[0];
+        }
 
-        return $uuid;
+        return [
+            'username' => $matches[2],
+            'ip' => $address,
+            'world' => $matches[5],
+            'x' => (float) $matches[6],
+            'y' => (float) $matches[7],
+            'z' => (float) $matches[8],
+            'entity_id' => (int) $matches[4],
+        ];
     }
 
     /**
@@ -217,11 +245,11 @@ class MinecraftLogService
             ? now()->toDateString()
             : $this->extractDateFromFile($currentFile);
 
-        if (!preg_match(self::REGEX_LOG_TIME, $timeString, $m)) {
-            throw new \Exception('无法从日志行解析时间: ' . $timeString);
+        if (! preg_match(self::REGEX_LOG_TIME, $timeString, $m)) {
+            throw new \Exception('无法从日志行解析时间: '.$timeString);
         }
 
-        return Carbon::createFromFormat('Y-m-d H:i:s', $date . ' ' . $m[1]);
+        return Carbon::createFromFormat('Y-m-d H:i:s', $date.' '.$m[1]);
     }
 
     /**
@@ -231,8 +259,8 @@ class MinecraftLogService
      */
     private function extractDateFromFile(string $currentFile): string
     {
-        if (!preg_match(self::REGEX_DATE_FILE, $currentFile, $m)) {
-            throw new \Exception('无法从文件名解析日期: ' . $currentFile);
+        if (! preg_match(self::REGEX_DATE_FILE, $currentFile, $m)) {
+            throw new \Exception('无法从文件名解析日期: '.$currentFile);
         }
 
         return $m[1];

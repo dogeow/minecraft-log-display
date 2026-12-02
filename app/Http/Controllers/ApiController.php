@@ -16,6 +16,9 @@ use App\Services\MinecraftServerStatus;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\JsonResource;
+use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Auth;
 
 class ApiController extends Controller
@@ -54,10 +57,10 @@ class ApiController extends Controller
         $isAdmin = $this->isRequestAdmin();
         $query = User::query();
         if ($isAdmin) {
-            $query->with('loginLocations');
+            $query->with(['loginLocations.login', 'loginLocations.user']);
         }
 
-        if ($request->has('search')) {
+        if ($request->filled('search')) {
             $query->where('username', 'like', '%'.$request->search.'%');
         }
 
@@ -72,16 +75,8 @@ class ApiController extends Controller
         }
 
         $users = $query->orderBy('id')->paginate($request->integer('per_page', 8))->withQueryString();
-        $usersData = UserResource::collection($users->items())->toArray($request);
 
-        return response()->json([
-            'paginatedData' => [
-                'data' => json_decode(json_encode($usersData), true),
-                'links' => $users->linkCollection()->toArray(),
-                'meta' => array_diff_key($users->toArray(), ['data' => true]),
-            ],
-            'isAdmin' => $isAdmin,
-        ]);
+        return $this->archiveResponse($request, $users, UserResource::class, $isAdmin);
     }
 
     /**
@@ -95,7 +90,7 @@ class ApiController extends Controller
         $query = DailyStat::query()
             ->with('user');
 
-        if ($request->search) {
+        if ($request->filled('search')) {
             $query->whereHas('user', function ($q) use ($request) {
                 $q->where('username', 'like', '%'.$request->search.'%');
             });
@@ -104,16 +99,8 @@ class ApiController extends Controller
         $this->applyDateRange($query, $request, 'date');
         $this->applySort($query, $request, 'date');
         $dailyStats = $query->orderByDesc('id')->paginate($request->integer('per_page', 10))->withQueryString();
-        $data = DailyStatResource::collection($dailyStats->items());
 
-        return response()->json([
-            'paginatedData' => [
-                'data' => json_decode(json_encode($data), true),
-                'links' => $dailyStats->linkCollection()->toArray(),
-                'meta' => array_diff_key($dailyStats->toArray(), ['data' => true]),
-            ],
-            'isAdmin' => $this->isRequestAdmin(),
-        ]);
+        return $this->archiveResponse($request, $dailyStats, DailyStatResource::class, $this->isRequestAdmin());
     }
 
     /**
@@ -127,7 +114,7 @@ class ApiController extends Controller
         $query = Login::query()
             ->with('user');
 
-        if ($request->search) {
+        if ($request->filled('search')) {
             $query->whereHas('user', function ($q) use ($request) {
                 $q->where('username', 'like', '%'.$request->search.'%');
             });
@@ -136,16 +123,8 @@ class ApiController extends Controller
         $this->applyDateRange($query, $request, 'login_at');
         $this->applySort($query, $request, 'login_at');
         $logins = $query->orderByDesc('id')->paginate($request->integer('per_page', 10))->withQueryString();
-        $data = LoginResource::collection($logins->items());
 
-        return response()->json([
-            'paginatedData' => [
-                'data' => json_decode(json_encode($data), true),
-                'links' => $logins->linkCollection()->toArray(),
-                'meta' => array_diff_key($logins->toArray(), ['data' => true]),
-            ],
-            'isAdmin' => $this->isRequestAdmin(),
-        ]);
+        return $this->archiveResponse($request, $logins, LoginResource::class, $this->isRequestAdmin());
     }
 
     /**
@@ -156,13 +135,14 @@ class ApiController extends Controller
     public function chat(Request $request): JsonResponse
     {
         $this->validateFilters($request, ['sent_at']);
-        $query = ChatMessage::with('user');
+        $isAdmin = $this->isRequestAdmin();
+        $query = ChatMessage::query();
 
-        if ($request->has('search')) {
-            $query->where(function ($q) use ($request) {
+        if ($request->filled('search')) {
+            $query->where(function ($q) use ($request, $isAdmin) {
                 $q->where('username', 'like', '%'.$request->search.'%');
                 // Hidden chat content must not be discoverable through public search.
-                if ($this->isRequestAdmin()) {
+                if ($isAdmin) {
                     $q->orWhere('content', 'like', '%'.$request->search.'%');
                 }
             });
@@ -171,16 +151,8 @@ class ApiController extends Controller
         $this->applyDateRange($query, $request, 'sent_at');
         $this->applySort($query, $request, 'sent_at');
         $chatMessages = $query->orderByDesc('id')->paginate($request->integer('per_page', 8))->withQueryString();
-        $data = ChatMessageResource::collection($chatMessages->items());
 
-        return response()->json([
-            'paginatedData' => [
-                'data' => json_decode(json_encode($data), true),
-                'links' => $chatMessages->linkCollection()->toArray(),
-                'meta' => array_diff_key($chatMessages->toArray(), ['data' => true]),
-            ],
-            'isAdmin' => $this->isRequestAdmin(),
-        ]);
+        return $this->archiveResponse($request, $chatMessages, ChatMessageResource::class, $isAdmin);
     }
 
     /**
@@ -194,7 +166,7 @@ class ApiController extends Controller
         $query = LoginLocation::query()
             ->with(['user', 'login']);
 
-        if ($request->search) {
+        if ($request->filled('search')) {
             $query->whereHas('user', function ($q) use ($request) {
                 $q->where('username', 'like', '%'.$request->search.'%');
             });
@@ -212,15 +184,25 @@ class ApiController extends Controller
             $query->latest('login_locations.created_at');
         }
         $locations = $query->orderByDesc('login_locations.id')->paginate($request->integer('per_page', 10))->withQueryString();
-        $data = LoginLocationResource::collection($locations->items());
+
+        return $this->archiveResponse($request, $locations, LoginLocationResource::class, $this->isRequestAdmin());
+    }
+
+    /** @param class-string<JsonResource> $resource */
+    private function archiveResponse(Request $request, LengthAwarePaginator $page, string $resource, bool $isAdmin): JsonResponse
+    {
+        $items = $resource::collection($page->items())->resolve($request);
+        $page->setCollection(collect($items));
+        $meta = $page->toArray();
+        $data = Arr::pull($meta, 'data');
 
         return response()->json([
             'paginatedData' => [
-                'data' => json_decode(json_encode($data), true),
-                'links' => $locations->linkCollection()->toArray(),
-                'meta' => array_diff_key($locations->toArray(), ['data' => true]),
+                'data' => $data,
+                'links' => $meta['links'],
+                'meta' => $meta,
             ],
-            'isAdmin' => $this->isRequestAdmin(),
+            'isAdmin' => $isAdmin,
         ]);
     }
 

@@ -15,7 +15,7 @@ Minecraft 服务器日志分析与展示系统，基于 Laravel 构建。
 
 - **后端**: Laravel 13, PHP 8.3+
 - **前端**: React 19 + React Router + SWR + Tailwind CSS 4，Blade 提供 SPA 入口
-- **数据库**: MySQL
+- **数据库**: SQLite（本地开发与测试）或 MySQL
 
 ## 项目结构
 
@@ -66,9 +66,11 @@ php artisan minecraft:process-logs
 # 导入历史日志
 php artisan minecraft:import-history
 
-# 清理日志缓存
-php artisan minecraft:trim-cache
+# 手动指定 latest.log 已处理的行数；向后调整可能重复导入记录
+php artisan minecraft:set-cache 123
 ```
+
+实时处理保存文件读取位置，只消费已写完的行。历史导入读取 `YYYY-MM-DD-N.log`，并接续处理 `latest.log`。选择清空重建会在同一个数据库事务中重建档案，并保留管理员账户。追加模式会重新读取目录中的全部历史文件，请仅放入需要补录的历史文件；重复导入会重复写入聊天。
 
 ## 配置
 
@@ -76,23 +78,28 @@ php artisan minecraft:trim-cache
 
 ```plain
 MINECRAFT_LOG_PATH=/path/to/minecraft/server/logs
-MINECRAFT_SERVER_HOST=localhost
+MINECRAFT_SERVER_IP=127.0.0.1
 MINECRAFT_SERVER_PORT=25565
+MINECRAFT_SERVER_QUERY_PORT=25565
 ```
+
+将 `APP_TIMEZONE` 设为游戏服务器写日志时使用的时区。实时处理和历史导入需要使用同一个支持锁的持久缓存；多个进程运行时确保它们使用同一个缓存存储。
 
 ## 开发
 
+首次初始化本地 SQLite 环境时运行：
+
 ```bash
-# 安装依赖
+cp .env.example .env
 composer install
-
-# 运行迁移
+npm ci
+php artisan key:generate
+touch database/database.sqlite
 php artisan migrate
-
-# 启动开发服务器
-php artisan serve
+composer dev
 ```
 
+需要在本地启用定时日志处理时，另开终端运行 `php artisan schedule:work`。
 
 ## 档案查询与管理界面
 
@@ -108,17 +115,15 @@ php artisan serve
 - 前台保留 Minecraft 风格，状态通过自建 WebSocket 自动更新；未启用或断连时每分钟自动兜底，无刷新工具栏。主题沿用天空太阳/月亮点击切换，在线玩家沿用草地站立角色展示
 - WebSocket 默认关闭，完整启用要求、WSS/Supervisor 示例、安全边界和回退步骤见 [实时更新部署说明](docs/realtime.md)
 
-本次界面改进不需要数据库迁移。部署时需要同时发布 PHP/React 源码并重新构建前端资源。
+部署新版时运行 `php artisan migrate --force` 并重新构建前端资源。新迁移允许暂时未知的玩家 UUID 为空，等到日志读出 UUID 后补齐。
 
 ## 检查
 
 ```bash
-npm ci
 npm test
 npm run build
-
-# 使用独立测试环境，禁止指向生产数据库
-APP_ENV=testing DB_CONNECTION=sqlite DB_DATABASE=:memory: CACHE_STORE=array SESSION_DRIVER=array composer test
+composer test
+npm run test:reverb
 ```
 
-运行 Laravel 测试需要有效的测试用 `APP_KEY`、PHP SQLite/mbstring/XML 扩展和 Composer 依赖。新增功能测试只创建临时内存数据库，不修改真实服务器日志。
+Laravel 测试使用测试密钥、内存 SQLite 和临时日志文件，需要 PHP SQLite、mbstring、XML 扩展和 Composer 依赖。Reverb 集成测试启动临时本地服务，默认端口为 `18787`，可通过 `REVERB_TEST_PORT` 覆盖。

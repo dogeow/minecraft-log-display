@@ -25,6 +25,7 @@ export function startStatusUpdates({
   let connecting = false;
   let live = false;
   let needsReconnect = false;
+  let subscriptionFailed = false;
   let refreshTimer = null;
   let fallbackTimer = null;
   let inFlight = false;
@@ -75,6 +76,7 @@ export function startStatusUpdates({
             if (!active()) return;
             live = true;
             needsReconnect = false;
+            subscriptionFailed = false;
             lastMessageAt = now();
             state("live");
             requestRefresh();
@@ -82,6 +84,7 @@ export function startStatusUpdates({
           disconnected(reason) {
             if (!active()) return;
             live = false;
+            subscriptionFailed = reason === "subscription-error";
             needsReconnect = reason === "failed" || reason === "disconnected";
             state("fallback");
           },
@@ -119,7 +122,16 @@ export function startStatusUpdates({
       if (!live || now() - lastMessageAt > 90000) {
         state("fallback");
         requestRefresh();
-        if (needsReconnect) transport?.reconnect();
+        if (subscriptionFailed && transport) {
+          // A healthy socket can still have a failed channel subscription.
+          const failedTransport = transport;
+          generation++;
+          transport = null;
+          subscriptionFailed = false;
+          failedTransport.disconnect();
+        } else if (needsReconnect) {
+          transport?.reconnect();
+        }
         if (!transport) connect();
       }
       armFallback();
@@ -132,6 +144,8 @@ export function startStatusUpdates({
     transport = null;
     connecting = false;
     live = false;
+    needsReconnect = false;
+    subscriptionFailed = false;
     dirty = true;
     if (refreshTimer !== null) browser.clearTimeout(refreshTimer);
     if (fallbackTimer !== null) browser.clearTimeout(fallbackTimer);

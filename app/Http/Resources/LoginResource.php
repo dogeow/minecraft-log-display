@@ -15,7 +15,7 @@ class LoginResource extends JsonResource
             'logout_at' => $this->logout_at?->format('Y-m-d H:i:s'),
             'duration' => $this->duration,
             'user' => [
-                'username' => $this->user->username,
+                'username' => $this->user?->username,
             ],
         ];
     }
